@@ -3,6 +3,17 @@
 # Usage: ./install_shortcut.sh            (install)
 #        ./install_shortcut.sh --remove   (uninstall)
 set -eu
+umask 077
+
+# Least privilege: this only writes inside your own home folder.
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Please run this as your normal user, not with sudo/root." >&2
+    exit 1
+fi
+if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; then
+    echo "HOME is not set to a valid folder." >&2
+    exit 1
+fi
 
 APP_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 # Always use the real home folder. Snap-packaged editors (e.g. VSCodium) redirect
@@ -21,7 +32,8 @@ find_desktop_dir() {
     # Fall back to the user-dirs config, then common folder names.
     local conf="$HOME/.config/user-dirs.dirs"
     if [ -f "$conf" ]; then
-        d="$(sed -n 's/^XDG_DESKTOP_DIR="\(.*\)"$/\1/p' "$conf" | head -n1 | sed "s|^\$HOME|$HOME|")"
+        d="$(sed -n 's/^XDG_DESKTOP_DIR="\(.*\)"$/\1/p' "$conf" | head -n1)"
+        d="${d/#\$HOME/$HOME}"
         if [ -n "$d" ] && [ "$d" != "$HOME" ] && [ -d "$d" ]; then
             echo "$d"; return 0
         fi
@@ -61,9 +73,14 @@ if [ ! -d "$APP_DIR/.venv" ]; then
     echo "Note: no .venv found. The launcher will use the system python3 (needs python3-tk and openpyxl)."
 fi
 
-chmod +x "$APP_DIR/run.sh" "$APP_DIR/main.py" 2>/dev/null || true
+if [ ! -f "$APP_DIR/run.sh" ]; then
+    echo "run.sh was not found next to this script." >&2
+    exit 1
+fi
+chmod u+x "$APP_DIR/run.sh"
 mkdir -p "$APPS_DIR"
 
+rm -f "$APPS_DIR/$ENTRY"
 cat > "$APPS_DIR/$ENTRY" <<DESKTOP
 [Desktop Entry]
 Type=Application
@@ -77,7 +94,7 @@ Terminal=false
 Categories=Education;
 StartupNotify=true
 DESKTOP
-chmod 755 "$APPS_DIR/$ENTRY"
+chmod 700 "$APPS_DIR/$ENTRY"
 
 command -v update-desktop-database >/dev/null && update-desktop-database "$APPS_DIR" 2>/dev/null || true
 
@@ -91,8 +108,9 @@ if [ -z "$DESKTOP_DIR" ]; then
     exit 0
 fi
 
+rm -f "$DESKTOP_DIR/$ENTRY"
 cp "$APPS_DIR/$ENTRY" "$DESKTOP_DIR/$ENTRY"
-chmod 755 "$DESKTOP_DIR/$ENTRY"
+chmod 700 "$DESKTOP_DIR/$ENTRY"
 echo "  Desktop icon: $DESKTOP_DIR/$ENTRY"
 
 # Ubuntu (GNOME) requires desktop icons to be marked trusted before they launch.

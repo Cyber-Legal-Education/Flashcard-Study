@@ -19,7 +19,7 @@ A small Python desktop flashcard program. Import a CSV, TSV, or Excel spreadshee
 - Ubuntu Linux
 - Python 3.10 or newer recommended
 - Tkinter (`python3-tk` on Ubuntu)
-- `openpyxl` for Excel files (`.xlsx` / `.xlsm`). CSV and TSV imports use Python's standard library.
+- `openpyxl` and `defusedxml` for Excel files (`.xlsx` / `.xlsm`); both are installed by `requirements.txt`. CSV and TSV imports use Python's standard library only. Excel import refuses to run without `defusedxml`, because it is what protects against malicious XML.
 
 ## 2. Set up in VS Codium
 
@@ -113,14 +113,50 @@ The tests cover spreadsheet row extraction, CSV/TSV/Excel loading, database pers
 - `.tsv`: tab-separated
 - `.xlsx` / `.xlsm`: Excel workbooks; formulas are read using their last saved cached values
 
-Legacy `.xls` workbooks are not supported. Save those as `.xlsx` or `.csv` first.
+Legacy `.xls` workbooks are not supported. Save those as `.xlsx` or `.csv` first. See *Security and system impact* for size limits.
 
-## Safety notes
+## Security and system impact
 
-- All database access uses parameterized SQL; spreadsheet text is only ever displayed, never executed. Macros in `.xlsm` files are not run.
-- Imports are limited to files under 25 MB and 50,000 cards per import.
-- The database folder and file are created readable only by your user account.
-- The importer never modifies your original spreadsheet.
+**What the app touches on your computer**
+
+| Where | What | When |
+|---|---|---|
+| `~/.local/share/flashcard_study/` | The SQLite database (folder `0700`, file `0600`) | Always |
+| `~/.local/share/applications/flashcard-study.desktop` and your Desktop | Launcher | Only if you run `install_shortcut.sh` (`--remove` deletes them) |
+| Your spreadsheet | Read once, **never modified** | During import |
+
+It never uses the network, never starts other programs, never needs `sudo`, creates no temporary files and leaves nothing running in the background. The installer refuses to run as root. Everything is removed by deleting the project folder, the database folder above, and (if installed) the two launcher files.
+
+**How imported files are treated (they are untrusted input)**
+
+- Only regular files are accepted, read once with a hard size cap, so a folder, device or named pipe cannot hang the app.
+- Excel files are zip archives. They are inspected before any parsing, and "zip bombs" (small files that expand to gigabytes) are rejected. Formulas are never evaluated, macros in `.xlsm` files are never run, and links to external workbooks are not followed.
+- XML is parsed with `defusedxml` (required) to block entity-expansion attacks.
+- A file cannot make the app use unbounded memory by lying about its size: a sheet that claims to be thousands of columns wide is read as at most 50.
+- Text is stripped of control characters, and spreadsheet text is only ever *displayed*, never executed or interpreted.
+- All database access uses bound parameters (no SQL is ever built from file contents). Deleted decks are overwritten on disk (`secure_delete`).
+
+**Limits** (constants at the top of `flashcards.py`)
+
+| Limit | Value | If exceeded |
+|---|---|---|
+| File size | 25 MB | Import refused |
+| Excel size after unzipping | 150 MB, 1,000 internal files | Import refused |
+| Rows per sheet | 100,000 | Import refused |
+| Cards per import | 50,000 | Import refused |
+| Columns read | first 50 | Later columns are ignored |
+| Question / answer length | 4,000 characters | Shortened with "…" |
+| Deck name length | 100 characters | Import refused |
+| Empty rows in a row | 10,000 | Reading stops there (formatted-but-empty area) |
+
+**Keeping dependencies safe.** The app has only two third-party packages, installed into the project's `.venv` (nothing is installed system-wide). Check them for known vulnerabilities from time to time:
+
+```bash
+python -m pip install pip-audit
+pip-audit -r requirements.txt
+```
+
+**Out of scope.** Another program running as *your* user can already read and change your files, so the app does not try to defend against that.
 
 ## Note for VSCodium (snap) users
 

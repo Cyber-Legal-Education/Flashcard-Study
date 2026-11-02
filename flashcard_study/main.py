@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import os
 import random
+import sqlite3
+import sys
 import tkinter as tk
+import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
 from flashcards import (
+    MAX_DECK_NAME_CHARS,
     Deck,
     Flashcard,
     FlashcardDatabase,
     available_sheets,
+    default_database_path,
     extract_entries,
     load_table,
 )
+
+PREVIEW_CHARS = 200  # keep the import preview small however long a cell is
 
 
 class ImportWizard(tk.Toplevel):
@@ -27,7 +35,6 @@ class ImportWizard(tk.Toplevel):
         self.file_path = file_path
         self.title("Import spreadsheet")
         self.transient(parent)
-        self.grab_set()
         self.resizable(True, False)
         self.minsize(570, 390)
 
@@ -40,7 +47,8 @@ class ImportWizard(tk.Toplevel):
             self.destroy()
             return
 
-        self.deck_name_var = tk.StringVar(value=file_path.stem.replace("_", " ").strip())
+        default_name = " ".join(file_path.stem.replace("_", " ").split())[:MAX_DECK_NAME_CHARS]
+        self.deck_name_var = tk.StringVar(value=default_name)
         self.header_var = tk.BooleanVar(value=True)
         self.question_var = tk.StringVar()
         self.answer_var = tk.StringVar()
@@ -51,6 +59,13 @@ class ImportWizard(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.update_idletasks()
         self._center_over_parent()
+        # Make the dialog modal. grab_set() fails on some window managers if the
+        # window is not visible yet, so wait for it and tolerate failure.
+        try:
+            self.wait_visibility()
+            self.grab_set()
+        except tk.TclError:
+            pass
 
     def _build_ui(self) -> None:
         outer = ttk.Frame(self, padding=18)
@@ -160,6 +175,11 @@ class ImportWizard(tk.Toplevel):
         self.answer_var.set(old_answer if old_answer in labels else labels[1])
         self._update_preview()
 
+    @staticmethod
+    def _shorten(text: str) -> str:
+        text = " ".join(text.split())
+        return text if len(text) <= PREVIEW_CHARS else text[: PREVIEW_CHARS - 1] + "…"
+
     def _update_preview(self) -> None:
         if not self.rows:
             return
@@ -181,7 +201,7 @@ class ImportWizard(tk.Toplevel):
         )
         if sample:
             self.preview_label.configure(
-                text=f"Question: {sample[0] or '(blank)'}\nAnswer: {sample[1] or '(blank)'}"
+                text=f"Question: {self._shorten(sample[0]) or '(blank)'}\nAnswer: {self._shorten(sample[1]) or '(blank)'}"
             )
         else:
             self.preview_label.configure(text="No data rows were found under the selected headings.")
@@ -240,13 +260,13 @@ class ImportWizard(tk.Toplevel):
 
 
 class FlashcardApp(tk.Tk):
-    def __init__(self) -> None:
+    def __init__(self, database: Optional[FlashcardDatabase] = None) -> None:
         super().__init__()
         self.title("Flashcard Study")
         self.geometry("900x680")
         self.minsize(650, 520)
 
-        self.database = FlashcardDatabase()
+        self.database = database or FlashcardDatabase()
         self.decks: list[Deck] = []
         self.cards: list[Flashcard] = []
         self.order: list[int] = []
@@ -264,6 +284,29 @@ class FlashcardApp(tk.Tk):
         self.bind("<Right>", self._arrow_shortcut(self.next_card))
         self.bind("<Left>", self._arrow_shortcut(self.previous_card))
         self.focus_set()
+
+    def report_callback_exception(self, exc_type, exc_value, exc_tb) -> None:
+        """Show errors from button/key handlers in a dialog.
+
+        Tk normally prints them to stderr, which is invisible when the app is
+        started from a desktop icon.
+        """
+        traceback.print_exception(exc_type, exc_value, exc_tb, file=sys.stderr)
+        try:
+            messagebox.showerror(
+                "Unexpected error",
+                f"Something went wrong:\n\n{exc_type.__name__}: {exc_value}\n\nYour saved decks are not affected.",
+                parent=self,
+            )
+        except tk.TclError:
+            pass
+
+    def _focused_widget(self) -> Optional[tk.Misc]:
+        # focus_get() can raise KeyError (e.g. while a combobox list is open).
+        try:
+            return self.focus_get()
+        except (KeyError, tk.TclError):
+            return None
 
     def _configure_style(self) -> None:
         style = ttk.Style(self)
@@ -383,8 +426,10 @@ class FlashcardApp(tk.Tk):
 
     def _on_card_resize(self, event: tk.Event) -> None:
         wrap = max(200, event.width - 80)
-        self.question_label.configure(wraplength=wrap)
-        self.answer_label.configure(wraplength=wrap)
+        if wrap != getattr(self, "_wrap", None):
+            self._wrap = wrap
+            self.question_label.configure(wraplength=wrap)
+            self.answer_label.configure(wraplength=wrap)
 
     def choose_import_file(self) -> None:
         selected = filedialog.askopenfilename(
@@ -531,7 +576,7 @@ class FlashcardApp(tk.Tk):
 
     def _arrow_shortcut(self, action):
         def handler(_event: object = None) -> Optional[str]:
-            if isinstance(self.focus_get(), ttk.Combobox):
+            if isinstance(self._focused_widget(), ttk.Combobox):
                 return None  # arrows change the combobox selection instead
             action()
             return "break"
@@ -540,15 +585,28 @@ class FlashcardApp(tk.Tk):
     def _space_shortcut(self, _event: object = None) -> Optional[str]:
         # Let a focused button/checkbox/combobox handle Space itself; otherwise
         # Space would fire twice (widget + window) and cancel itself out.
-        if isinstance(self.focus_get(), (ttk.Button, ttk.Checkbutton, ttk.Combobox)):
+        if isinstance(self._focused_widget(), (ttk.Button, ttk.Checkbutton, ttk.Combobox)):
             return None
         self.toggle_answer()
         return "break"
 
 
 def main() -> None:
-    app = FlashcardApp()
-    app.mainloop()
+    os.umask(0o077)  # any file this app creates is private to the current user
+    try:
+        database = FlashcardDatabase()
+    except (sqlite3.Error, OSError, RuntimeError) as exc:
+        # Show the problem even when launched from a desktop icon (no terminal).
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror(
+            "Flashcard Study cannot start",
+            f"The flashcard database could not be opened.\n\n{exc}\n\nLocation: {default_database_path()}",
+            parent=root,
+        )
+        root.destroy()
+        sys.exit(1)
+    FlashcardApp(database).mainloop()
 
 
 if __name__ == "__main__":
